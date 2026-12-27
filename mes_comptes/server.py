@@ -2,7 +2,7 @@
 
 Lecture seule : aucun appel de paiement n'existe dans ce fichier.
 """
-import base64, datetime as dt, hashlib, json, os, re, secrets, subprocess, tempfile, threading, time
+import base64, contextvars, datetime as dt, hashlib, json, os, re, secrets, subprocess, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 import regles
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +23,10 @@ PREFS = {"phone": "", "big": True, "limit": 200, "bud": True, "subs": True, "wee
          "prefix": "Mes comptes", "budpct": 80, "wday": 0, "hour": 9, "am": 7, "pm": 18, "days": 7}
 BOUNDS = {"limit": (1, 1_000_000), "budpct": (10, 99), "wday": (0, 6), "hour": (0, 23), "am": (0, 22), "pm": (1, 23), "days": (1, 60)}
 LOCK = threading.RLock()
-SYNC = threading.Lock()
-KEY = os.path.join(DATA, "cle.pem")
+SYNCS = {}  # un verrou de lecture par utilisateur
+USER = contextvars.ContextVar("user")  # chaque utilisateur Home Assistant a son propre dossier
+FILES = ["etat.json", "banques.json", "conf.json", "cle.pem", "notif.json", "envois.json", "alertes.json", "attente.json"]
+CODE = f"{secrets.randbelow(10**6):06d}"
 
 
 class Err(Exception):
@@ -33,19 +35,53 @@ class Err(Exception):
         self.status, self.kind = status, kind
 
 
+def home():
+    d = os.path.join(DATA, "utilisateurs", USER.get())
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def users():
+    try:
+        return sorted(u for u in os.listdir(os.path.join(DATA, "utilisateurs")) if re.fullmatch(r"[\w-]{1,64}", u, re.A))
+    except FileNotFoundError:
+        return []
+
+
+def lock():
+    with LOCK:
+        return SYNCS.setdefault(USER.get(), threading.Lock())
+
+
+def legacy():
+    """Données d'avant la version 1.6, pas encore attribuées à un utilisateur."""
+    return [f for f in FILES if os.path.exists(os.path.join(DATA, f))]
+
+
+def claim(admin, code):
+    if not admin and not secrets.compare_digest(str(code).encode(), CODE.encode()):
+        raise Err("Ce code n'est pas le bon. Il est dans l'onglet Journal de l'app.")
+    if not legacy():
+        raise Err("Ces données ont déjà été récupérées.")
+    if read("etat.json", {}).get("state") or os.path.exists(os.path.join(home(), "cle.pem")):
+        raise Err("Ton espace contient déjà des données. Fais d'abord Réglages > Tout effacer.")
+    for f in legacy():
+        os.replace(os.path.join(DATA, f), os.path.join(home(), f))
+
+
 def read(name, default):
     try:
-        with open(os.path.join(DATA, name), encoding="utf-8") as f:
+        with open(os.path.join(home(), name), encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return default
 
 
 def write(name, text):
-    fd, tmp = tempfile.mkstemp(dir=DATA)  # créé en 0600
+    fd, tmp = tempfile.mkstemp(dir=home())  # créé en 0600
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
-    os.replace(tmp, os.path.join(DATA, name))
+    os.replace(tmp, os.path.join(home(), name))
 
 
 # ---------- Enable Banking ----------
@@ -63,7 +99,8 @@ def token(app, key):
     return msg + "." + b64(r.stdout)
 
 
-def call(method, path, body=None, app=None, key=KEY):
+def call(method, path, body=None, app=None, key=None):
+    key = key or os.path.join(home(), "cle.pem")
     app = app or read("conf.json", {}).get("app")
     if not app:
         raise Err("Ajoute d'abord ta clé Enable Banking.")
@@ -92,10 +129,10 @@ def set_key(name, pem):
     if not m or "PRIVATE KEY" not in pem:
         raise Err("Choisis le fichier .pem téléchargé par Enable Banking, sans changer son nom.")
     write("cle-test.pem", pem)
-    test = os.path.join(DATA, "cle-test.pem")
+    test = os.path.join(home(), "cle-test.pem")
     try:
         call("GET", "/aspsps?country=FR", app=m[0], key=test)
-        os.replace(test, KEY)
+        os.replace(test, os.path.join(home(), "cle.pem"))
     finally:
         if os.path.exists(test):
             os.remove(test)
@@ -113,7 +150,7 @@ def auth(bank):
     secs = min(int(a.get("maximum_consent_validity") or 90 * 86400), 180 * 86400) - 600
     until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=secs)
     state = secrets.token_urlsafe(24)
-    r = call("POST", "/auth", {"access": {"valid_until": until.isoformat(timespec="seconds")},
+    r = call("POST", "/auth", {"access": {"valid_until": until.isoformat(timespec="seconds"), "balances": True, "transactions": True},
                                "aspsp": {"name": a["name"], "country": a["country"]}, "state": state,
                                "redirect_url": REDIRECT, "psu_type": "personal"})
     if not str(r.get("url", "")).startswith("https://"):
@@ -148,7 +185,7 @@ def finish(url):
     conf = read("banques.json", {})
     conf[p["bank"]] = {"session": r["session_id"], "until": (r.get("access") or {}).get("valid_until", ""), "accounts": keep, "skipped": skipped}
     write("banques.json", json.dumps(conf))
-    os.remove(os.path.join(DATA, "attente.json"))
+    os.remove(os.path.join(home(), "attente.json"))
 
 
 def pages(uid, since):
@@ -173,15 +210,26 @@ def label_of(t):
     return re.sub(r"\s+", " ", s).strip() or "Opération sans libellé"
 
 
+def balance(uid):
+    """Solde en euros, en préférant celui qui tient compte des paiements en attente."""
+    L = [x for x in call("GET", f"/accounts/{urllib.parse.quote(uid, safe='')}/balances").get("balances") or []
+         if (x.get("balance_amount") or {}).get("currency") == "EUR"]
+    order = ["ITAV", "ITBD", "CLAV", "XPCD", "CLBD"]
+    L.sort(key=lambda x: order.index(x.get("balance_type")) if x.get("balance_type") in order else 9)
+    if not L:
+        raise Err("Solde non fourni par la banque.")
+    return round(float(L[0]["balance_amount"]["amount"]) * 100)
+
+
 def sync(since):
-    out, errors = [], []
+    out, errors, pend, bal = [], [], {}, {}
     today = dt.date.today()
     for bank, b in read("banques.json", {}).items():
         want = str(since.get(bank) or today - dt.timedelta(days=365))
         if not re.fullmatch(r"\d{4}-\d\d-\d\d", want):
             raise Err("Date invalide.")
         try:
-            got = []
+            got, wait = [], []
             for i, a in enumerate(b["accounts"]):
                 try:
                     txs = pages(a["uid"], want)
@@ -194,24 +242,35 @@ def sync(since):
                 for t in txs:
                     m = t.get("transaction_amount") or {}
                     d = t.get("booking_date") or t.get("transaction_date") or t.get("value_date")
-                    if t.get("status", "BOOK") != "BOOK" or m.get("currency") != "EUR" or not d:
+                    status = t.get("status", "BOOK")
+                    if status not in ("BOOK", "PDNG") or m.get("currency") != "EUR" or not (d or status == "PDNG"):
                         continue
                     c = abs(round(float(m["amount"]) * 100)) * (-1 if t.get("credit_debit_indicator") == "DBIT" else 1)
                     if not c:
                         continue
-                    l = label_of(t)
+                    l, name = label_of(t), bank + (f" ({i + 1})" if i else "")
+                    if status == "PDNG":  # montré à part, jamais compté
+                        wait.append({"d": (d or str(today))[:10], "b": name, "l": l, "c": c})
+                        continue
                     k = f"eb|{a['hash']}|{d[:10]}|{c}|{l}"
                     seen[k] = seen.get(k, 0) + 1
-                    got.append({"id": f"{k}#{seen[k]}", "d": d[:10], "b": bank + (f" ({i + 1})" if i else ""), "l": l, "c": c, "s": "eb"})
+                    got.append({"id": f"{k}#{seen[k]}", "d": d[:10], "b": name, "l": l, "c": c, "s": "eb"})
+                try:
+                    bal[a["uid"]] = {"v": balance(a["uid"]), "t": int(time.time() * 1000)}
+                except Err as e:  # un solde manquant ne bloque pas les opérations
+                    bal[a["uid"]] = {"err": "Renouvelle l'accord dans Mes banques pour voir le solde." if e.status in (401, 403, 422) else str(e)}
+                except (KeyError, TypeError, ValueError):
+                    bal[a["uid"]] = {"err": "Solde illisible."}
             out += got
+            pend[bank] = wait
         except Err as e:
             errors.append(f"{bank} : {e}")
-    return {"tx": out, "errors": errors}
+    return {"tx": out, "errors": errors, "pend": pend, "bal": bal}
 
 
 def merge():
     """Lit les banques, ajoute ce qui est nouveau, puis prévient si besoin."""
-    with SYNC:  # une seule lecture à la fois
+    with lock():  # une seule lecture à la fois
         with LOCK:
             st = read("etat.json", {"rev": 0, "state": None})["state"]
             banks = read("banques.json", {})
@@ -228,7 +287,15 @@ def merge():
             s = j["state"] or {"tx": [], "rules": {}, "ov": {}, "demo": False}
             new = regles.fresh(s["tx"], r["tx"])
             s["tx"] += new
-            if s["tx"]:
+            s["pend"] = [t for t in s.get("pend") or [] if re.sub(r" \(\d+\)$", "", t["b"]) not in r["pend"] and re.sub(r" \(\d+\)$", "", t["b"]) in banks] + [t for L in r["pend"].values() for t in L]
+            conf = read("banques.json", {})
+            for b in conf.values():
+                for a in b["accounts"]:
+                    new_bal = r["bal"].get(a["uid"])
+                    if new_bal:  # en cas d'échec, garde le dernier solde connu
+                        a["bal"] = {**a.get("bal", {}), **new_bal} if "err" in new_bal else new_bal
+            write("banques.json", json.dumps(conf))
+            if s["tx"] or s["pend"]:
                 s["last"] = int(time.time() * 1000)
                 write("etat.json", json.dumps({"rev": j["rev"] + 1, "state": s}))
         try:
@@ -373,7 +440,7 @@ def quote(sym):
 
 
 def prices():
-    with SYNC:
+    with lock():
         with LOCK:
             st = read("etat.json", {}).get("state")
         todo, got, errors, rates = ((st or {}).get("inv") or {}).get("pos") or [], {}, [], {"EUR": 1.0}
@@ -461,18 +528,21 @@ def tick(now):
 
 def loop():
     while True:
-        try:
-            tick(dt.datetime.now())
-        except Err as e:
-            print("Tâche automatique :", e, flush=True)
-        except Exception as e:  # la tâche doit survivre à une réponse inattendue
-            print("Tâche automatique :", type(e).__name__, flush=True)
+        for u in users():
+            USER.set(u)
+            try:
+                tick(dt.datetime.now())
+            except Err as e:
+                print("Tâche automatique :", e, flush=True)
+            except Exception as e:  # la tâche doit survivre à une réponse inattendue
+                print("Tâche automatique :", type(e).__name__, flush=True)
         time.sleep(60)
 
 
-def status():
-    return {"ha": bool(SUP_TOKEN), "key": os.path.exists(KEY), "redirect": REDIRECT, "all": BANKS, "banks": {
-        n: {"until": b["until"][:10], "accounts": [a["label"] for a in b["accounts"]], "skipped": b["skipped"]}
+def status(admin=None):
+    return {"claim": ("oui" if admin else "code") if admin is not False and legacy() else "", "ha": bool(SUP_TOKEN), "key": os.path.exists(os.path.join(home(), "cle.pem")), "redirect": REDIRECT, "all": BANKS, "banks": {
+        n: {"until": b["until"][:10], "accounts": [a["label"] for a in b["accounts"]], "skipped": b["skipped"],
+            "bal": [{"n": n + (f" ({i + 1})" if i else ""), "label": a["label"], **a.get("bal", {})} for i, a in enumerate(b["accounts"])]}
         for n, b in read("banques.json", {}).items()}}
 
 
@@ -494,6 +564,15 @@ class H(BaseHTTPRequestHandler):
             return self.client_address[0] in ("172.30.32.2", "::ffff:172.30.32.2")
         return self.headers.get("Host", "") in (f"localhost:{PORT}", f"127.0.0.1:{PORT}")
 
+    def who(self):
+        """(utilisateur, administrateur). Ces en-têtes sont posés par Home Assistant, pas par le navigateur."""
+        if not INGRESS:
+            return "local", True
+        u, g = self.headers.get("X-Remote-User-Id") or "", self.headers.get("X-Remote-User-Groups")
+        if not re.fullmatch(r"[\w-]{8,64}", u, re.A):
+            raise Err("Home Assistant n'a pas indiqué qui tu es. Mets-le à jour, puis rouvre l'app.", 403)
+        return u, None if g is None else "system-admin" in g.split(",")
+
     def out(self, code, body, ctype="application/json"):
         b = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
@@ -513,6 +592,8 @@ class H(BaseHTTPRequestHandler):
         if not path.startswith("/api/") or self.headers.get("X-Mes-Comptes") != "1":
             return self.out(404, {"error": "Introuvable."})
         try:
+            user, admin = self.who()
+            USER.set(user)
             n = int(self.headers.get("Content-Length") or 0)
             if n > 30_000_000:
                 raise Err("Données trop volumineuses.", 413)
@@ -521,17 +602,20 @@ class H(BaseHTTPRequestHandler):
             if slow:
                 return self.out(200, slow())  # long : ne bloque pas le reste
             with LOCK:
-                r = self.route(self.command + " " + path[5:], j)
-            self.out(200, r if r is not None else status())
+                r = self.route(self.command + " " + path[5:], j, admin)
+                r = r if r is not None else status(admin)
+            self.out(200, r)
         except Err as e:
             self.out(e.status if 400 <= e.status < 600 else 400, {"error": str(e)})
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             print("Erreur :", type(e).__name__, flush=True)  # jamais de données bancaires dans le journal
             self.out(500, {"error": "Réponse inattendue. Réessaie."})
 
-    def route(self, r, j):
+    def route(self, r, j, admin):
         if r == "GET status":
-            return status()
+            return status(admin)
+        if r == "POST claim":
+            return claim(admin, j.get("code", ""))
         if r == "GET state":
             return read("etat.json", {"rev": 0, "state": None})
         if r == "PUT state":
@@ -566,6 +650,8 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(DATA, mode=0o700, exist_ok=True)
+    if legacy():
+        print("Données de la version précédente à récupérer. Code, si l'app le demande :", CODE, flush=True)
     print("Mes comptes est prêt." if INGRESS else f"Mes comptes est prêt : http://localhost:{PORT}", flush=True)
     threading.Thread(target=loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0" if INGRESS else "127.0.0.1", PORT), H).serve_forever()
